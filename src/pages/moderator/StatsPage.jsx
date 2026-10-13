@@ -40,7 +40,7 @@ const StatsPage = () => {
         const res = await api.get(`/moderator/stats?range=${filter}`);
         setStats(res.data);
       } catch (err) {
-        console.error("Failed to load statistics:", err);
+        console.error("Failed to load statistics:", err.message);
         setStats(null);
       } finally {
         setLoading(false);

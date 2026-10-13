@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import api from "../../api/axios";
+import { ModeratorContext } from "../../context/ModeratorContextStore";
 
 const ModeratorNavbar = ({ isConnected }) => {
   const navigate = useNavigate();
   const [loggingOut, setLoggingOut] = useState(false);
+  const { clearSession } = useContext(ModeratorContext);
 
   const handleLogout = async () => {
     if (loggingOut) return;
@@ -14,9 +16,12 @@ const ModeratorNavbar = ({ isConnected }) => {
     try {
       await api.post("/auth/logout");
     } catch (error) {
-      console.error("[Moderator Logout] Logout request failed:", error);
+      console.error(
+        "[Moderator Logout] Logout request failed:",
+        error.response?.status || error.message,
+      );
     } finally {
-      localStorage.removeItem("token");
+      clearSession();
 
       navigate("/moderate/logs/workspace", {
         replace: true,

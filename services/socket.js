@@ -1,6 +1,7 @@
 import { io } from "socket.io-client";
+import { API_BASE_URL } from "../src/api/axios";
 
-const SOCKET_URL = import.meta.env.VITE_SOCKET_URL || "http://localhost:5000";
+const SOCKET_URL = API_BASE_URL.replace(/\/api\/?$/, "");
 
 export const socket = io(SOCKET_URL, {
   autoConnect: false,

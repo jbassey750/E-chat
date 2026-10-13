@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useContext, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import api from "../../api/axios";
+import { ModeratorContext } from "../../context/ModeratorContextStore";
 
 const ModeratorLogin = () => {
   const [email, setEmail] = useState("");
@@ -10,65 +11,50 @@ const ModeratorLogin = () => {
   const [error, setError] = useState("");
 
   const navigate = useNavigate();
+  const { setSession } = useContext(ModeratorContext);
+  const submissionInProgress = useRef(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
 
+    if (submissionInProgress.current) return;
+
+    submissionInProgress.current = true;
     setLoading(true);
     setError("");
-
-    console.debug("[Moderator Login] Login submit", { email });
 
     try {
       const response = await api.post("/auth/moderator-login", {
         email,
         password,
+      }, {
+        timeout: 15000,
       });
 
-      console.debug(
-        "[Moderator Login] Login response",
-        response.data
-      );
+      const { success, token, user, message } = response.data || {};
 
-      // Make sure a token exists
-      if (!response.data.token) {
-        setError("Login failed. No authentication token was returned.");
-        return;
+      if (!success || typeof token !== "string" || !token.trim()) {
+        throw new Error(message || "Login failed. No valid session was returned.");
       }
 
-      // Make sure this account is actually a moderator
-      const user = response.data.user;
-
-      if (user?.role !== "moderator") {
-        setError("This login page is for moderators only.");
-        return;
+      if (
+        user?.role !== "moderator" ||
+        (user.moderatorAccountStatus &&
+          user.moderatorAccountStatus !== "active")
+      ) {
+        throw new Error("This login page is for active moderators only.");
       }
 
-      // Store moderator token
-      localStorage.setItem("token", response.data.token);
-
-      // Open the moderator home page after login.
+      setSession(token, user);
       navigate("/moderator/workspace/home", { replace: true });
     } catch (err) {
-      const backendMessage = err.response?.data?.message;
-
-      console.error("[Moderator Login] Login error", {
-        status: err.response?.status,
-        message: err.message,
-        response: err.response?.data,
-        url: err.config?.url,
-        baseURL: err.config?.baseURL,
-      });
-
       setError(
-        backendMessage ||
-          `Login failed${
-            err.response?.status
-              ? ` (${err.response.status})`
-              : ""
-          }: ${err.message}`
+        err.response?.data?.message ||
+          err.message ||
+          "Login failed. Please check your credentials and try again.",
       );
     } finally {
+      submissionInProgress.current = false;
       setLoading(false);
     }
   };

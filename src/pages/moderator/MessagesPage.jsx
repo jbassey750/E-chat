@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
 
-import api from "../../api/axios";
+import api, { API_BASE_URL } from "../../api/axios";
 import { ModeratorContext } from "../../context/ModeratorContextStore";
 
 import AssignmentCard from "../../components/moderation/AssignmentCard";
@@ -33,9 +33,7 @@ const MessagesPage = () => {
   // API + SOCKET URL
   // =========================================================
 
-  const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000/api";
-
-  const SOCKET_URL = API_URL.replace(/\/api\/?$/, "");
+  const SOCKET_URL = API_BASE_URL.replace(/\/api\/?$/, "");
 
   // =========================================================
   // Keep assignment ref updated
@@ -111,7 +109,7 @@ const MessagesPage = () => {
 
       return formattedMessages;
     } catch (error) {
-      console.error("Failed to load chat history:", error);
+      console.error("Failed to load chat history:", error.message);
       throw error;
     }
   }, []);
@@ -168,7 +166,7 @@ const MessagesPage = () => {
 
       setIsWaitingForReply(shouldWait);
     } catch (error) {
-      console.error("Unable to activate assignment:", error);
+      console.error("Unable to activate assignment:", error.message);
 
       setError(
         error.response?.data?.message ||
@@ -202,14 +200,6 @@ const MessagesPage = () => {
 
         const moderator = profileResponse.data.user;
 
-        console.log("========== MODERATOR PROFILE ==========");
-        console.log("Moderator:", moderator);
-        console.log("Moderator ID:", moderator._id);
-        console.log("Moderator Name:", moderator.fullName);
-        console.log("Moderator Username:", moderator.username);
-        console.log("Role:", moderator.role);
-        console.log("======================================");
-
         if (moderator.role !== "moderator") {
           throw new Error("Moderator access required.");
         }
@@ -236,7 +226,10 @@ const MessagesPage = () => {
 
         socket.on("connect_error", (socketError) => {
           setIsConnected(false);
-          console.error("Moderator Socket connection error:", socketError);
+          console.error(
+            "Moderator Socket connection error:",
+            socketError.message,
+          );
         });
 
         socket.on("disconnect", () => setIsConnected(false));
@@ -266,7 +259,10 @@ const MessagesPage = () => {
 
             setIsWaitingForReply(false);
           } catch (error) {
-            console.error("Error handling fake-account-message:", error);
+            console.error(
+              "Error handling fake-account-message:",
+              error.message,
+            );
 
             setError(
               error.response?.data?.message ||
@@ -316,7 +312,7 @@ const MessagesPage = () => {
 
             setIsWaitingForReply(shouldWait);
           } catch (error) {
-            console.error("Unable to reload chat history:", error);
+            console.error("Unable to reload chat history:", error.message);
           }
         };
 
@@ -405,7 +401,10 @@ const MessagesPage = () => {
               setAssignmentNotice(null);
             }, 4000);
           } catch (error) {
-            console.error("Error activating transferred assignment:", error);
+            console.error(
+              "Error activating transferred assignment:",
+              error.message,
+            );
           }
         };
 
@@ -438,7 +437,10 @@ const MessagesPage = () => {
           setIsWaitingForReply(true);
         }
       } catch (err) {
-        console.error("Moderator Messages initialization error:", err);
+        console.error(
+          "Moderator Messages initialization error:",
+          err.message,
+        );
 
         if (!mounted) return;
 
@@ -538,7 +540,7 @@ const MessagesPage = () => {
 
       setIsWaitingForReply(true);
     } catch (err) {
-      console.error("Moderator send message error:", err);
+      console.error("Moderator send message error:", err.message);
 
       const errorCode = err.response?.data?.code;
 

@@ -22,6 +22,7 @@ const MessagesPage = () => {
 
   const socketRef = useRef(null);
   const assignmentRef = useRef(null);
+  const messageImageUrlsRef = useRef(new Set());
 
   // =========================================================
   // AUTO SCROLL REF
@@ -42,6 +43,16 @@ const MessagesPage = () => {
   useEffect(() => {
     assignmentRef.current = assignment;
   }, [assignment]);
+
+  useEffect(
+    () => () => {
+      messageImageUrlsRef.current.forEach((imageUrl) =>
+        URL.revokeObjectURL(imageUrl),
+      );
+      messageImageUrlsRef.current.clear();
+    },
+    [],
+  );
 
   // =========================================================
   // AUTO SCROLL TO LATEST MESSAGE
@@ -81,6 +92,24 @@ const MessagesPage = () => {
     return "real";
   };
 
+  const loadMessageImage = async (message) => {
+    const existingImage = message.image || message.mediaUrl;
+    if (existingImage) return existingImage;
+    if (!message.imageFileId || !message._id) return null;
+
+    try {
+      const response = await api.get(`/messages/${message._id}/image`, {
+        responseType: "blob",
+      });
+      const imageUrl = URL.createObjectURL(response.data);
+      messageImageUrlsRef.current.add(imageUrl);
+      return imageUrl;
+    } catch (imageError) {
+      console.error("Failed to load assigned chat image:", imageError.message);
+      return null;
+    }
+  };
+
   // =========================================================
   // Load complete chat history
   // =========================================================
@@ -101,11 +130,14 @@ const MessagesPage = () => {
 
       const serverMessages = response.data.messages || [];
 
-      const formattedMessages = serverMessages.map((message) => ({
-        ...message,
-        senderType: getSenderType(message, currentAssignment),
-        createdAt: message.createdAt || new Date().toISOString(),
-      }));
+      const formattedMessages = await Promise.all(
+        serverMessages.map(async (message) => ({
+          ...message,
+          image: await loadMessageImage(message),
+          senderType: getSenderType(message, currentAssignment),
+          createdAt: message.createdAt || new Date().toISOString(),
+        })),
+      );
 
       return formattedMessages;
     } catch (error) {
@@ -749,6 +781,14 @@ const MessagesPage = () => {
                     }}
                   >
                     <div>{msg.message}</div>
+                    {msg.image && (
+                      <img
+                        src={msg.image}
+                        alt="Chat attachment"
+                        className="img-fluid rounded mt-2"
+                        style={{ maxHeight: "240px" }}
+                      />
+                    )}
 
                     {/* =================================
                         MODERATOR NAME + TIME

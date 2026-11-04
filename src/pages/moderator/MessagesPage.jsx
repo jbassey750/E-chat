@@ -1,12 +1,21 @@
 import { Fragment, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { io } from "socket.io-client";
 
-import api, { API_BASE_URL } from "../../api/axios";
+import api, { API_BASE_URL, AUTH_FAILURE_EVENT } from "../../api/axios";
 import { ModeratorContext } from "../../context/ModeratorContextStore";
 
 import AssignmentCard from "../../components/moderation/AssignmentCard";
 import MessageComposer from "../../components/moderation/MessageComposer";
 import WaitingOverlay from "../../components/common/WaitingOverlay";
+
+const compareMessagesChronologically = (first, second) => {
+  const firstTime = new Date(first.createdAt || 0).getTime();
+  const secondTime = new Date(second.createdAt || 0).getTime();
+  if (firstTime !== secondTime) return firstTime - secondTime;
+
+  return String(first._id || first.id || "").localeCompare(
+    String(second._id || second.id || ""),
+  );
+};
 
 const MessagesPage = () => {
   const { setIsConnected } = useContext(ModeratorContext);
@@ -20,21 +29,19 @@ const MessagesPage = () => {
   const [error, setError] = useState("");
   const [assignmentNotice, setAssignmentNotice] = useState(null);
 
-  const socketRef = useRef(null);
   const assignmentRef = useRef(null);
+  const isSubmittingRef = useRef(false);
+  const assignmentRefreshVersionRef = useRef(0);
+  const historyLoadVersionRef = useRef(0);
   const messageImageUrlsRef = useRef(new Set());
+  const completedAssignmentIdsRef = useRef(new Set());
+  const lastEventIdRef = useRef(null);
 
   // =========================================================
   // AUTO SCROLL REF
   // =========================================================
 
   const messagesEndRef = useRef(null);
-
-  // =========================================================
-  // API + SOCKET URL
-  // =========================================================
-
-  const SOCKET_URL = API_BASE_URL.replace(/\/api\/?$/, "");
 
   // =========================================================
   // Keep assignment ref updated
@@ -139,7 +146,7 @@ const MessagesPage = () => {
         })),
       );
 
-      return formattedMessages;
+      return formattedMessages.sort(compareMessagesChronologically);
     } catch (error) {
       console.error("Failed to load chat history:", error.message);
       throw error;
@@ -173,6 +180,14 @@ const MessagesPage = () => {
       return;
     }
 
+    const assignmentId = incomingAssignment.assignmentId?.toString();
+    if (
+      assignmentId &&
+      completedAssignmentIdsRef.current.has(assignmentId)
+    ) {
+      return;
+    }
+
     const chatId = incomingAssignment.chatId?._id || incomingAssignment.chatId;
 
     if (!chatId) {
@@ -189,8 +204,19 @@ const MessagesPage = () => {
       setAssignment(updatedAssignment);
 
       assignmentRef.current = updatedAssignment;
+      setMessages([]);
 
+      const historyVersion = ++historyLoadVersionRef.current;
       const history = await loadChatHistory(chatId, updatedAssignment);
+
+      if (
+        historyVersion !== historyLoadVersionRef.current ||
+        (assignmentId &&
+          completedAssignmentIdsRef.current.has(assignmentId)) ||
+        assignmentRef.current?.assignmentId?.toString() !== assignmentId
+      ) {
+        return;
+      }
 
       setMessages(history);
 
@@ -208,331 +234,326 @@ const MessagesPage = () => {
     }
   }, [loadChatHistory]);
 
+  const clearWorkspace = useCallback(() => {
+    historyLoadVersionRef.current += 1;
+    assignmentRef.current = null;
+    setAssignment(null);
+    setMessages([]);
+    setIsWaitingForReply(true);
+    setAssignmentNotice(null);
+    setError("");
+    messageImageUrlsRef.current.forEach((imageUrl) =>
+      URL.revokeObjectURL(imageUrl),
+    );
+    messageImageUrlsRef.current.clear();
+  }, []);
+
   // =========================================================
-  // Load moderator profile + socket + assignments
+  // Load moderator profile + authenticated SSE + assignments
   // =========================================================
 
   useEffect(() => {
     let mounted = true;
+    let stopped = false;
+    let controller;
+    const sseUrl = `${API_BASE_URL}/events/stream`;
 
-    const initializeModerator = async () => {
-      try {
-        setLoading(true);
-        setError("");
+    const refreshAssignments = async (preferredAssignmentId = null) => {
+      const requestVersion = ++assignmentRefreshVersionRef.current;
+      const response = await api.get("/moderator/assignments");
+      if (!response.data?.success) {
+        throw new Error(
+          response.data?.message || "Unable to load assignments.",
+        );
+      }
+      if (
+        !mounted ||
+        requestVersion !== assignmentRefreshVersionRef.current
+      ) {
+        return;
+      }
 
-        // ---------------------------------------------
-        // Get logged-in moderator
-        // ---------------------------------------------
+      const now = Date.now();
+      const activeAssignments = (response.data.chats || []).filter(
+        (item) =>
+          item.status === "active" &&
+          item.expiresAt &&
+          new Date(item.expiresAt).getTime() > now,
+      );
+      const preferredAssignment = preferredAssignmentId
+        ? activeAssignments.find(
+            (item) =>
+              item.assignmentId?.toString() ===
+              preferredAssignmentId.toString(),
+          )
+        : null;
+      const selectedAssignment = preferredAssignment || activeAssignments[0];
 
-        const profileResponse = await api.get("/profile/me");
+      if (!selectedAssignment) {
+        clearWorkspace();
+        return;
+      }
 
-        if (!profileResponse.data?.success) {
-          throw new Error("Unable to load moderator profile.");
+      await activateAssignment(selectedAssignment);
+    };
+
+    const handleStreamEvent = (event) => {
+      if (event.id) lastEventIdRef.current = event.id;
+
+      const { type, data } = event;
+      if (type === "assignment-completed") {
+        const completedId = data?.assignmentId?.toString();
+        if (!completedId) return;
+        completedAssignmentIdsRef.current.add(completedId);
+        if (
+          assignmentRef.current?.assignmentId?.toString() === completedId
+        ) {
+          assignmentRefreshVersionRef.current += 1;
+          clearWorkspace();
         }
+        return;
+      }
 
-        const moderator = profileResponse.data.user;
-
-        if (moderator.role !== "moderator") {
-          throw new Error("Moderator access required.");
-        }
-
-        if (!mounted) return;
-
-        // ---------------------------------------------
-        // Connect Socket.IO
-        // ---------------------------------------------
-
-        const socket = io(SOCKET_URL, {
-          transports: ["websocket"],
-          withCredentials: true,
-        });
-
-        socketRef.current = socket;
-
-        socket.on("connect", () => {
-          setIsConnected(true);
-          console.log("MODERATOR SOCKET CONNECTED");
-
-          socket.emit("join-user", moderator._id.toString());
-        });
-
-        socket.on("connect_error", (socketError) => {
-          setIsConnected(false);
-          console.error(
-            "Moderator Socket connection error:",
-            socketError.message,
-          );
-        });
-
-        socket.on("disconnect", () => setIsConnected(false));
-
-        // =====================================================
-        // NEW MESSAGE FROM REAL/PREMIUM USER
-        // =====================================================
-
-        const handleFakeAccountMessage = async (data) => {
-          if (!data) return;
-
-          try {
-            const incomingAssignment = {
-              assignmentId: data.assignmentId,
-              chatId: data.chatId,
-              fakeUser: data.fakeUser,
-              realUser: data.realUser,
-              status: data.status || "active",
-              assignedAt: data.assignedAt,
-              expiresAt: data.expiresAt,
-              lastMessage: data.message || null,
-              lastMessageAt:
-                data.message?.createdAt || new Date().toISOString(),
-            };
-
-            await activateAssignment(incomingAssignment);
-
-            setIsWaitingForReply(false);
-          } catch (error) {
-            console.error(
-              "Error handling fake-account-message:",
-              error.message,
+      if (type === "sync-required") {
+        void refreshAssignments().catch((error) => {
+          console.error("Unable to synchronize moderator assignments:", error);
+          if (mounted) {
+            setError(
+              error.response?.data?.message ||
+                error.message ||
+                "Unable to refresh assignments.",
             );
+          }
+        });
+        return;
+      }
 
+      if (type === "assignment-expired") {
+        const expiredId = data?.assignmentId?.toString();
+        if (
+          expiredId &&
+          assignmentRef.current?.assignmentId?.toString() === expiredId
+        ) {
+          assignmentRefreshVersionRef.current += 1;
+          clearWorkspace();
+        }
+        return;
+      }
+
+      if (
+        type === "assignment-transferred" ||
+        type === "fake-account-message"
+      ) {
+        void refreshAssignments(data?.assignmentId).catch((error) => {
+          console.error("Unable to load assigned conversation:", error);
+          if (mounted) {
             setError(
               error.response?.data?.message ||
                 error.message ||
                 "Unable to load new conversation.",
             );
           }
-        };
+        });
+        return;
+      }
 
-        socket.on("fake-account-message", handleFakeAccountMessage);
+      if (type === "new-message" && data) {
+        const currentAssignment = assignmentRef.current;
+        const currentChatId =
+          currentAssignment?.chatId?._id || currentAssignment?.chatId;
+        const messageChatId = data.chat?._id || data.chat;
+        if (
+          !currentAssignment ||
+          !messageChatId ||
+          currentChatId?.toString() !== messageChatId.toString()
+        ) {
+          return;
+        }
 
-        // =====================================================
-        // NORMAL NEW MESSAGE EVENT
-        // =====================================================
-
-        const handleNewMessage = async (message) => {
-          if (!message) return;
-
-          const currentAssignment = assignmentRef.current;
-
-          if (!currentAssignment) {
-            return;
-          }
-
-          const currentChatId =
-            currentAssignment.chatId?._id || currentAssignment.chatId;
-
-          const messageChatId = message.chat?._id || message.chat;
-
-          if (
-            !messageChatId ||
-            !currentChatId ||
-            messageChatId.toString() !== currentChatId.toString()
-          ) {
-            return;
-          }
-
-          try {
-            const history = await loadChatHistory(
-              currentChatId,
-              currentAssignment,
-            );
-
+        const historyVersion = ++historyLoadVersionRef.current;
+        void loadChatHistory(currentChatId, currentAssignment)
+          .then((history) => {
+            if (
+              historyVersion !== historyLoadVersionRef.current ||
+              assignmentRef.current?.assignmentId?.toString() !==
+              currentAssignment.assignmentId?.toString()
+            ) {
+              return;
+            }
             setMessages(history);
+            setIsWaitingForReply(determineWaitingState(history));
+          })
+          .catch((error) => {
+            console.error("Unable to reload chat history:", error);
+          });
+      }
+    };
 
-            const shouldWait = determineWaitingState(history);
+    const consumeStream = async (response, signal) => {
+      if (!response.body) {
+        throw new Error("SSE response has no readable body.");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
 
-            setIsWaitingForReply(shouldWait);
-          } catch (error) {
-            console.error("Unable to reload chat history:", error.message);
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("SSE stream closed.");
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const dataLines = frame
+            .split("\n")
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart());
+          if (dataLines.length) {
+            try {
+              handleStreamEvent(JSON.parse(dataLines.join("\n")));
+            } catch (error) {
+              console.error("Failed to parse moderator SSE event:", error);
+            }
           }
-        };
-
-        socket.on("new-message", handleNewMessage);
-
-        // =====================================================
-        // ASSIGNMENT EXPIRED
-        // =====================================================
-        const handleAssignmentExpired = (data) => {
-          if (!data) return;
-
-          console.log("Assignment expired:", data);
-
-          const currentAssignment = assignmentRef.current;
-
-          if (
-            currentAssignment?.assignmentId &&
-            data.assignmentId &&
-            currentAssignment.assignmentId.toString() !==
-              data.assignmentId.toString()
-          ) {
-            return;
-          }
-
-          /**
-           * If the backend says another moderator received the assignment,
-           * remove it from this moderator.
-           */
-          if (data.reassigned === true) {
-            setAssignmentNotice({
-              type: "expired",
-              message:
-                data.message ||
-                "Your chat session has expired. This conversation has been reassigned to another moderator.",
-              showReload: true,
-            });
-
-            setAssignment(null);
-            assignmentRef.current = null;
-            setMessages([]);
-            setIsWaitingForReply(true);
-
-            return;
-          }
-
-          /**
-           * No other moderator was available.
-           *
-           * Keep the assignment. The next incoming message can renew it.
-           */
-          console.log(
-            "No replacement moderator available. Keeping assignment available for renewal.",
-          );
-        };
-
-        socket.on("assignment-expired", handleAssignmentExpired);
-
-        // =====================================================
-        // ASSIGNMENT TRANSFERRED / REASSIGNED
-        // =====================================================
-        const handleAssignmentTransferred = async (data) => {
-          if (!data) return;
-
-          console.log("🔄 Assignment transferred:", data);
-
-          const incomingAssignment = {
-            assignmentId: data.assignmentId,
-            chatId: data.chatId?._id || data.chatId,
-            fakeUser: data.fakeUser,
-            realUser: data.realUser,
-            status: "active",
-            assignedAt: data.assignedAt,
-            expiresAt: data.expiresAt,
-          };
-
-          try {
-            setAssignmentNotice({
-              type: "transferred",
-              message:
-                "A conversation has been assigned to you. You have 5 minutes to respond.",
-            });
-
-            await activateAssignment(incomingAssignment);
-
-            setTimeout(() => {
-              setAssignmentNotice(null);
-            }, 4000);
-          } catch (error) {
-            console.error(
-              "Error activating transferred assignment:",
-              error.message,
-            );
-          }
-        };
-
-        socket.on("assignment-transferred", handleAssignmentTransferred);
-
-        // =====================================================
-        // LOAD EXISTING MODERATOR ASSIGNMENTS
-        // =====================================================
-
-        const assignmentsResponse = await api.get("/moderator/assignments");
-
-        if (!mounted) return;
-
-        if (!assignmentsResponse.data?.success) {
-          throw new Error(
-            assignmentsResponse.data?.message || "Unable to load assignments.",
-          );
-        }
-
-        const assignedChats = assignmentsResponse.data.chats || [];
-
-        if (assignedChats.length > 0) {
-          await activateAssignment(assignedChats[0]);
-        } else {
-          setAssignment(null);
-          assignmentRef.current = null;
-
-          setMessages([]);
-
-          setIsWaitingForReply(true);
-        }
-      } catch (err) {
-        console.error(
-          "Moderator Messages initialization error:",
-          err.message,
-        );
-
-        if (!mounted) return;
-
-        setError(
-          err.response?.data?.message ||
-            err.message ||
-            "Unable to load moderator messages.",
-        );
-      } finally {
-        if (mounted) {
-          setLoading(false);
+          boundary = buffer.indexOf("\n\n");
         }
       }
     };
 
-    initializeModerator();
+    const runStream = async () => {
+      let retryDelay = 1000;
+      while (!stopped) {
+        controller = new AbortController();
+        try {
+          const token = localStorage.getItem("token");
+          if (!token) {
+            setIsConnected(false);
+            window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+            return;
+          }
+          const headers = { Authorization: `Bearer ${token}` };
+          if (lastEventIdRef.current) {
+            headers["Last-Event-ID"] = lastEventIdRef.current;
+          }
+          console.info("Connecting moderator SSE:", sseUrl);
+          const response = await fetch(sseUrl, {
+            method: "GET",
+            headers,
+            credentials: "include",
+            signal: controller.signal,
+          });
+
+          if (response.status === 401 || response.status === 403) {
+            setIsConnected(false);
+            console.warn("Moderator SSE authorization rejected:", {
+              url: sseUrl,
+              status: response.status,
+            });
+            if (response.status === 401) {
+              window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+            }
+            return;
+          }
+          if (!response.ok) {
+            throw new Error(`SSE stream returned HTTP ${response.status}.`);
+          }
+
+          retryDelay = 1000;
+          if (mounted) setIsConnected(true);
+          console.info("Moderator SSE connected:", {
+            url: sseUrl,
+            status: response.status,
+          });
+          void refreshAssignments().catch((error) => {
+            console.error("Unable to refresh moderator assignments:", error);
+          });
+          await consumeStream(response, controller.signal);
+        } catch (error) {
+          if (stopped || error.name === "AbortError") return;
+          if (mounted) setIsConnected(false);
+          console.error("Moderator SSE connection error:", {
+            url: sseUrl,
+            message: error.message,
+            retryDelay,
+          });
+          await new Promise((resolve) => setTimeout(resolve, retryDelay));
+          retryDelay = Math.min(retryDelay * 2, 30000);
+        }
+      }
+    };
+
+    const initializeModerator = async () => {
+      try {
+        setLoading(true);
+        setError("");
+        const profileResponse = await api.get("/profile/me");
+        if (!profileResponse.data?.success) {
+          throw new Error("Unable to load moderator profile.");
+        }
+        if (profileResponse.data.user.role !== "moderator") {
+          throw new Error("Moderator access required.");
+        }
+        if (!mounted) return;
+
+        void runStream();
+        await refreshAssignments();
+      } catch (error) {
+        console.error("Moderator Messages initialization error:", error);
+        if (mounted) {
+          setError(
+            error.response?.data?.message ||
+              error.message ||
+              "Unable to load moderator messages.",
+          );
+        }
+      } finally {
+        if (mounted) setLoading(false);
+      }
+    };
+
+    void initializeModerator();
 
     return () => {
       mounted = false;
-
-      if (socketRef.current) {
-        console.log("🔌 Cleaning up moderator socket...");
-
-        socketRef.current.off("fake-account-message");
-        socketRef.current.off("new-message");
-        socketRef.current.off("assignment-transferred");
-        socketRef.current.off("assignment-expired");
-        socketRef.current.off("connect");
-        socketRef.current.off("connect_error");
-        socketRef.current.off("disconnect");
-
-        socketRef.current.disconnect();
-        socketRef.current = null;
-      }
+      stopped = true;
+      controller?.abort();
+      setIsConnected(false);
     };
-  }, [SOCKET_URL, activateAssignment, loadChatHistory, setIsConnected]);
+  }, [
+    activateAssignment,
+    clearWorkspace,
+    loadChatHistory,
+    setIsConnected,
+  ]);
 
   // =========================================================
   // Send moderator reply
   // =========================================================
 
   const handleSendMessage = async (text) => {
-    if (!text.trim()) return;
+    if (!text.trim() || isSubmittingRef.current) return false;
 
-    if (!assignment) {
+    const submittedAssignment = assignmentRef.current;
+    if (!submittedAssignment) {
       console.error("No active assignment.");
-      return;
+      return false;
     }
 
-    if (!assignment.assignmentId) {
+    const submittedAssignmentId =
+      submittedAssignment.assignmentId?.toString();
+    if (!submittedAssignmentId) {
       console.error("Assignment ID is missing.");
-      return;
+      return false;
     }
 
     try {
+      isSubmittingRef.current = true;
       setIsSubmitting(true);
       setError("");
 
       const response = await api.post("/moderator/reply", {
-        assignmentId: assignment.assignmentId,
+        assignmentId: submittedAssignmentId,
         message: text.trim(),
         messageType: "text",
       });
@@ -541,56 +562,42 @@ const MessagesPage = () => {
         throw new Error(response.data?.message || "Failed to send message.");
       }
 
-      const sentMessage = response.data.data;
-
-      // ---------------------------------------------
-      // Add moderator's message immediately
-      // ---------------------------------------------
-
-      setMessages((prev) => {
-        const alreadyExists = prev.some(
-          (msg) => msg._id?.toString() === sentMessage?._id?.toString(),
-        );
-
-        if (alreadyExists) {
-          return prev;
-        }
-
-        return [
-          ...prev,
-          {
-            ...sentMessage,
-
-            // Keep this as fake because the moderator
-            // is replying AS the fake profile.
-            senderType: "fake",
-
-            createdAt: sentMessage?.createdAt || new Date().toISOString(),
-          },
-        ];
-      });
-
-      setIsWaitingForReply(true);
+      completedAssignmentIdsRef.current.add(submittedAssignmentId);
+      if (
+        assignmentRef.current?.assignmentId?.toString() ===
+        submittedAssignmentId
+      ) {
+        assignmentRefreshVersionRef.current += 1;
+        clearWorkspace();
+      }
+      return true;
     } catch (err) {
       console.error("Moderator send message error:", err.message);
 
       const errorCode = err.response?.data?.code;
 
       if (errorCode === "CHAT_EXPIRED") {
-        setAssignmentNotice({
-          type: "expired",
-          message:
-            "Your chat session has expired. This conversation will be reassigned to another moderator.",
-          showReload: true,
-        });
-
-        return;
+        if (
+          assignmentRef.current?.assignmentId?.toString() ===
+          submittedAssignmentId
+        ) {
+          clearWorkspace();
+          setAssignmentNotice({
+            type: "expired",
+            message:
+              "Your chat session has expired. This conversation will be reassigned to another moderator.",
+            showReload: false,
+          });
+        }
+        return false;
       }
 
       setError(
         err.response?.data?.message || err.message || "Failed to send message.",
       );
+      return false;
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
     }
   };

@@ -1,12 +1,12 @@
 import axios from "axios";
 
 export const API_BASE_URL = (
-  import.meta.env.VITE_API_URL || "https://love-links.miinify.com/api"
+  import.meta.env.VITE_API_URL || "http://localhost:5000/api"
 ).replace(/\/$/, "");
 export const AUTH_FAILURE_EVENT = "moderator:unauthorized";
 
 const api = axios.create({
-  baseURL: API_BASE_URL,
+  baseURL: API_BASE_URL, 
 });
 
 api.interceptors.request.use((config) => {

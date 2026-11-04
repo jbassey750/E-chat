@@ -10,7 +10,7 @@ const MessageComposer = ({ onSendMessage, isDisabled, isSubmitting }) => {
   const characterCount = text.trim().length;
   const hasEnoughCharacters = characterCount >= MIN_CHARACTERS;
 
-  const handleSend = () => {
+  const handleSend = async () => {
     if (
       !text.trim() ||
       !hasEnoughCharacters ||
@@ -20,11 +20,13 @@ const MessageComposer = ({ onSendMessage, isDisabled, isSubmitting }) => {
       return;
     }
 
-    onSendMessage(text.trim());
-    setText("");
+    const sent = await onSendMessage(text.trim());
+    if (sent) {
+      setText("");
 
-    if (textareaRef.current) {
-      textareaRef.current.style.height = "auto";
+      if (textareaRef.current) {
+        textareaRef.current.style.height = "auto";
+      }
     }
   };
 

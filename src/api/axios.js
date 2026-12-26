@@ -9,11 +9,15 @@ const api = axios.create({
   baseURL: API_BASE_URL, 
 });
 
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("token");
+axios.interceptors.request.use((config) => {
+  const isLoginRequest = config.url?.includes("/auth/moderator-login");
 
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
+  if (!isLoginRequest) {
+    const token = localStorage.getItem("token");
+
+    if (token) {
+      config.headers.Authorization = `Bearer ${token}`;
+    }
   }
 
   return config;

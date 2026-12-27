@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { io } from "socket.io-client";
 
 import api, { API_BASE_URL, AUTH_FAILURE_EVENT } from "../../api/axios";
 import { ModeratorContext } from "../../context/ModeratorContextStore";
@@ -30,6 +31,8 @@ const MessagesPage = () => {
   const [assignmentNotice, setAssignmentNotice] = useState(null);
 
   const assignmentRef = useRef(null);
+  const socketRef = useRef(null);
+  const connectionStatusRef = useRef({ socket: false, sse: false });
   const isSubmittingRef = useRef(false);
   const assignmentRefreshVersionRef = useRef(0);
   const historyLoadVersionRef = useRef(0);
@@ -249,14 +252,22 @@ const MessagesPage = () => {
   }, []);
 
   // =========================================================
-  // Load moderator profile + authenticated SSE + assignments
+  // Load moderator profile, realtime transports, and assignments
   // =========================================================
 
   useEffect(() => {
     let mounted = true;
     let stopped = false;
     let controller;
+    let socket;
     const sseUrl = `${API_BASE_URL}/events/stream`;
+    const updateConnectionStatus = () => {
+      if (mounted) {
+        setIsConnected(
+          connectionStatusRef.current.socket && connectionStatusRef.current.sse,
+        );
+      }
+    };
 
     const refreshAssignments = async (preferredAssignmentId = null) => {
       const requestVersion = ++assignmentRefreshVersionRef.current;
@@ -340,10 +351,25 @@ const MessagesPage = () => {
         return;
       }
 
-      if (
-        type === "assignment-transferred" ||
-        type === "fake-account-message"
-      ) {
+      if (type === "assignment-transferred") {
+        void refreshAssignments(data?.assignmentId).catch((error) => {
+          console.error("Unable to load assigned conversation:", error);
+          if (mounted) {
+            setError(
+              error.response?.data?.message ||
+                error.message ||
+                "Unable to load new conversation.",
+            );
+          }
+        });
+      }
+    };
+
+    const handleSocketEvent = (event) => {
+      if (!event?.type) return;
+      const { type, data } = event;
+
+      if (type === "fake-account-message") {
         void refreshAssignments(data?.assignmentId).catch((error) => {
           console.error("Unable to load assigned conversation:", error);
           if (mounted) {
@@ -428,7 +454,8 @@ const MessagesPage = () => {
         try {
           const token = localStorage.getItem("token");
           if (!token) {
-            setIsConnected(false);
+            connectionStatusRef.current.sse = false;
+            updateConnectionStatus();
             window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
             return;
           }
@@ -445,7 +472,8 @@ const MessagesPage = () => {
           });
 
           if (response.status === 401 || response.status === 403) {
-            setIsConnected(false);
+            connectionStatusRef.current.sse = false;
+            updateConnectionStatus();
             console.warn("Moderator SSE authorization rejected:", {
               url: sseUrl,
               status: response.status,
@@ -460,7 +488,8 @@ const MessagesPage = () => {
           }
 
           retryDelay = 1000;
-          if (mounted) setIsConnected(true);
+          connectionStatusRef.current.sse = true;
+          updateConnectionStatus();
           console.info("Moderator SSE connected:", {
             url: sseUrl,
             status: response.status,
@@ -471,7 +500,8 @@ const MessagesPage = () => {
           await consumeStream(response, controller.signal);
         } catch (error) {
           if (stopped || error.name === "AbortError") return;
-          if (mounted) setIsConnected(false);
+          connectionStatusRef.current.sse = false;
+          updateConnectionStatus();
           console.error("Moderator SSE connection error:", {
             url: sseUrl,
             message: error.message,
@@ -496,6 +526,35 @@ const MessagesPage = () => {
         }
         if (!mounted) return;
 
+        const token = localStorage.getItem("token");
+        if (!token) {
+          window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+          return;
+        }
+
+        socket = io(new URL(API_BASE_URL).origin, {
+          auth: { token },
+          withCredentials: true,
+        });
+        socketRef.current = socket;
+        socket.on("connect", () => {
+          connectionStatusRef.current.socket = true;
+          updateConnectionStatus();
+        });
+        socket.on("disconnect", () => {
+          connectionStatusRef.current.socket = false;
+          updateConnectionStatus();
+        });
+        socket.on("connect_error", (socketError) => {
+          connectionStatusRef.current.socket = false;
+          updateConnectionStatus();
+          console.error("Moderator Socket.IO connection error:", socketError.message);
+          if (/auth|token/i.test(socketError.message)) {
+            window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+          }
+        });
+        socket.on("chat:event", handleSocketEvent);
+
         void runStream();
         await refreshAssignments();
       } catch (error) {
@@ -518,6 +577,9 @@ const MessagesPage = () => {
       mounted = false;
       stopped = true;
       controller?.abort();
+      connectionStatusRef.current = { socket: false, sse: false };
+      socket?.disconnect();
+      socketRef.current = null;
       setIsConnected(false);
     };
   }, [
@@ -552,15 +614,40 @@ const MessagesPage = () => {
       setIsSubmitting(true);
       setError("");
 
-      const response = await api.post("/moderator/reply", {
-        assignmentId: submittedAssignmentId,
-        message: text.trim(),
-        messageType: "text",
-      });
-
-      if (!response.data?.success) {
-        throw new Error(response.data?.message || "Failed to send message.");
+      const socket = socketRef.current;
+      if (!socket?.connected) {
+        throw new Error("Chat connection is unavailable. Please retry.");
       }
+
+      await new Promise((resolve, reject) => {
+        socket.timeout(20000).emit(
+          "moderator:reply",
+          {
+            assignmentId: submittedAssignmentId,
+            message: text.trim(),
+            messageType: "text",
+          },
+          (timeoutError, result) => {
+            if (timeoutError) {
+              reject(new Error("Message send timed out. Please retry."));
+              return;
+            }
+            if (result?.success) {
+              resolve(result);
+              return;
+            }
+
+            const error = new Error(
+              result?.message || "Failed to send message.",
+            );
+            error.response = {
+              status: result?.statusCode || 500,
+              data: result,
+            };
+            reject(error);
+          },
+        );
+      });
 
       completedAssignmentIdsRef.current.add(submittedAssignmentId);
       if (
